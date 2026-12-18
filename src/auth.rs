@@ -7,23 +7,111 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
 };
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use maud::html;
 use serde::Deserialize;
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 use tower_sessions::Session;
 use tracing::{error, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 const AUTH_SESSION_NAME: &str = "auth";
 const FAILED_EMAIL_COOLDOWN_SECS: i64 = 86400;
-// Login throttling: once THROTTLE_THRESHOLD failures accumulate, attempts are
-// rejected without verification until THROTTLE_WINDOW passed since the last
-// failure. Each new failure refreshes the window, so sustained attacks stay
-// locked out.
-const THROTTLE_THRESHOLD: i32 = 5;
-const THROTTLE_WINDOW_MINUTES: i64 = 15;
-const THROTTLE_SLEEP_SECS: u64 = 2;
+// Login throttling: each client IP gets a fixed window of attempts. The
+// check-and-reserve step is atomic, so concurrent requests cannot all slip
+// through while the failed-attempt counter is below the threshold.
+const THROTTLE_THRESHOLD: u32 = 5;
+const THROTTLE_WINDOW: Duration = Duration::from_secs(15 * 60);
+const THROTTLE_SLEEP: Duration = Duration::from_secs(2);
+const MAX_THROTTLE_ENTRIES: usize = 4096;
+// Bound memory used by Argon2 even when many clients try to log in at once.
+const MAX_CONCURRENT_VERIFICATIONS: usize = 2;
+
+#[derive(Clone, Copy)]
+struct ThrottleEntry {
+    failures: u32,
+    started: Instant,
+    last_seen: Instant,
+}
+
+struct LoginLimiter {
+    entries: Mutex<HashMap<String, ThrottleEntry>>,
+}
+
+impl LoginLimiter {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Atomically reserve one verification attempt for `ip`.
+    fn reserve(&self, ip: &str) -> bool {
+        self.reserve_at(ip, Instant::now())
+    }
+
+    fn reserve_at(&self, ip: &str, now: Instant) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Keep a spoofed-header flood from growing memory without bound.
+        if entries.len() >= MAX_THROTTLE_ENTRIES {
+            entries
+                .retain(|_, entry| now.saturating_duration_since(entry.started) < THROTTLE_WINDOW);
+            if entries.len() >= MAX_THROTTLE_ENTRIES {
+                if let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_seen)
+                    .map(|(ip, _)| ip.clone())
+                {
+                    entries.remove(&oldest);
+                }
+            }
+        }
+
+        if let Some(entry) = entries.get_mut(ip) {
+            if now.saturating_duration_since(entry.started) >= THROTTLE_WINDOW {
+                *entry = ThrottleEntry {
+                    failures: 1,
+                    started: now,
+                    last_seen: now,
+                };
+                return true;
+            }
+
+            entry.last_seen = now;
+            if entry.failures >= THROTTLE_THRESHOLD {
+                return false;
+            }
+            entry.failures += 1;
+            true
+        } else {
+            entries.insert(
+                ip.to_string(),
+                ThrottleEntry {
+                    failures: 1,
+                    started: now,
+                    last_seen: now,
+                },
+            );
+            true
+        }
+    }
+
+    fn reset(&self, ip: &str) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(ip);
+    }
+}
+
+static LOGIN_LIMITER: LazyLock<LoginLimiter> = LazyLock::new(LoginLimiter::new);
+static LOGIN_VERIFY_SLOTS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(MAX_CONCURRENT_VERIFICATIONS));
 
 #[derive(Deserialize)]
 pub struct LoginCredentials {
@@ -33,7 +121,6 @@ pub struct LoginCredentials {
 #[derive(sqlx::FromRow)]
 struct LoginStats {
     failed_attempts: i32,
-    last_failed_at: Option<chrono::DateTime<Utc>>,
     last_reset_at: Option<chrono::DateTime<Utc>>,
 }
 
@@ -43,35 +130,20 @@ fn get_real_ip(headers: &HeaderMap, addr: SocketAddr) -> String {
         .get("X-Real-IP")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        .map(|ip| ip.to_string())
         .unwrap_or_else(|| addr.ip().to_string())
 }
 
 async fn get_stats(state: &AppState) -> Option<LoginStats> {
     sqlx::query_as::<_, LoginStats>(
-        "SELECT failed_attempts, last_failed_at, last_reset_at
+        "SELECT failed_attempts, last_reset_at
          FROM login_stats WHERE id = 1",
     )
     .fetch_one(&state.pool)
     .await
     .map_err(|e| tracing::error!("Failed to get login stats: {}", e))
     .ok()
-}
-
-/// Global throttle gate, checked before password verification so that
-/// rejected attempts never pay for an Argon2 evaluation. The counter is
-/// global (single-user app), which also makes it immune to X-Real-IP spoofing.
-async fn is_throttled(state: &AppState) -> bool {
-    // Fail open on DB errors: a database hiccup should not lock the owner out
-    match get_stats(state).await {
-        Some(stats) => {
-            stats.failed_attempts >= THROTTLE_THRESHOLD
-                && stats.last_failed_at.is_some_and(|t| {
-                    Utc::now().signed_duration_since(t) < Duration::minutes(THROTTLE_WINDOW_MINUTES)
-                })
-        }
-        None => false,
-    }
 }
 
 fn login_failed_response() -> Response {
@@ -139,11 +211,25 @@ pub async fn login_handler(
 ) -> Response {
     let ip = get_real_ip(&headers, addr);
 
-    if is_throttled(&state).await {
+    // Limit concurrent Argon2 work first, so a login flood cannot exhaust
+    // memory just by waiting on the limiter.
+    let _verify_slot = match LOGIN_VERIFY_SLOTS.try_acquire() {
+        Ok(slot) => slot,
+        Err(_) => {
+            warn!(
+                "Login concurrency limit reached; rejecting attempt from {}",
+                ip
+            );
+            tokio::time::sleep(THROTTLE_SLEEP).await;
+            return login_failed_response();
+        }
+    };
+
+    if !LOGIN_LIMITER.reserve(&ip) {
         warn!("Throttled login attempt from {}", ip);
         // Keep the rejected response slow, so it does not stand out
         // timing-wise from a real verification attempt
-        tokio::time::sleep(std::time::Duration::from_secs(THROTTLE_SLEEP_SECS)).await;
+        tokio::time::sleep(THROTTLE_SLEEP).await;
         return login_failed_response();
     }
 
@@ -155,6 +241,7 @@ pub async fn login_handler(
         .is_ok();
 
     if pass_valid {
+        LOGIN_LIMITER.reset(&ip);
         let vault_key = match state.derive_vault_key(&creds.password) {
             Ok(key) => key,
             Err(e) => {
@@ -274,4 +361,40 @@ pub async fn logout_handler(State(state): State<AppState>, session: Session) -> 
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("HX-Redirect", "/login".parse().unwrap());
     (headers, "").into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limiter_is_atomic_per_ip() {
+        let limiter = LoginLimiter::new();
+        let start = Instant::now();
+
+        for _ in 0..THROTTLE_THRESHOLD {
+            assert!(limiter.reserve_at("192.0.2.1", start));
+        }
+        assert!(!limiter.reserve_at("192.0.2.1", start));
+        // Another client is unaffected by the first client's lockout.
+        assert!(limiter.reserve_at("192.0.2.2", start));
+    }
+
+    #[test]
+    fn limiter_window_and_success_reset() {
+        let limiter = LoginLimiter::new();
+        let start = Instant::now();
+
+        for _ in 0..THROTTLE_THRESHOLD {
+            assert!(limiter.reserve_at("192.0.2.1", start));
+        }
+        assert!(!limiter.reserve_at(
+            "192.0.2.1",
+            start + THROTTLE_WINDOW - Duration::from_secs(1)
+        ));
+        assert!(limiter.reserve_at("192.0.2.1", start + THROTTLE_WINDOW));
+
+        limiter.reset("192.0.2.1");
+        assert!(limiter.reserve_at("192.0.2.1", start + THROTTLE_WINDOW));
+    }
 }
