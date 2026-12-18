@@ -1,15 +1,16 @@
-# Deployment and secret migration (fish shell)
+# Deployment and secret migration (local fish, server bash)
 
 This guide assumes:
 
-- you use the fish shell;
+- your local shell is fish;
+- the server shell is bash;
 - `encryption.key` already exists in the repo root;
 - `cargo build --release` has already produced `target/release/station`;
 - you are willing to discard the existing vault contents.
 
-Commands marked **local** run on the build machine; commands marked **server**
-run on the deployed machine. Replace `APP_DIR` with the server app path, for
-example `/home/tatjam/station`.
+Commands marked **local** run on the build machine and use fish. Commands marked
+**server** run on the deployed machine and use bash. The server examples assume
+the app lives in `$HOME/station`; adjust `APP_DIR` if needed.
 
 ## Important warnings
 
@@ -65,42 +66,27 @@ Stop the existing station service using its process manager.
 Back up the current plaintext files. If possible, copy these backups off the
 server and delete the server-side plaintext copies after migration.
 
-```fish
-set -g APP_DIR /home/tatjam/station
+```bash
+APP_DIR="$HOME/station"
 cd "$APP_DIR"
 
 mkdir -p ~/station-secrets-backup
 chmod 700 ~/station-secrets-backup
 cp -p .env ~/station-secrets-backup/.env.old
+
+set -a
+. ./.env
+set +a
+
+cp -p "$CHISEL_KEY" ~/station-secrets-backup/chisel.key.old
+cp -p "$CHISEL_AUTHFILE" ~/station-secrets-backup/users.json.old
 ```
-
-The chisel paths are stored in `.env`. Read them without sourcing `.env`:
-
-```fish
-function dotenv_get --argument-names key file
-    set -l line (string match -r -- "^$key=.*" < "$file" | tail -n 1)
-    if test -z "$line"
-        return 1
-    end
-    set -l value (string replace -r -- "^$key=" "" $line)
-    string trim --chars "'\"" -- $value
-end
-
-set -g chisel_key (dotenv_get CHISEL_KEY .env)
-set -g chisel_auth (dotenv_get CHISEL_AUTHFILE .env)
-
-cp -p "$chisel_key" ~/station-secrets-backup/chisel.key.old
-cp -p "$chisel_auth" ~/station-secrets-backup/users.json.old
-```
-
-The `dotenv_get` helper is defined for the current fish session. If you open a
-new shell before encrypting secrets, re-run the helper definition above.
 
 ## 4. Put the new password hash in `.env` (server)
 
 With the service stopped and `.env` still plaintext:
 
-```fish
+```bash
 cd "$APP_DIR"
 nano .env
 ```
@@ -114,7 +100,7 @@ LOGIN_PASSWORD='$argon2id$v=19$m=19456,t=3,p=1$...'
 
 Confirm there is exactly one `LOGIN_PASSWORD` line:
 
-```fish
+```bash
 grep -c '^LOGIN_PASSWORD=' .env
 ```
 
@@ -122,7 +108,7 @@ If `.env` was already encrypted earlier, decrypt it first with the new binary
 and leave it plaintext until the chisel and secret steps below have been
 completed:
 
-```fish
+```bash
 ./station decrypt-file .env
 # edit .env; do not re-encrypt until section 7
 ```
@@ -132,51 +118,43 @@ completed:
 Do this after updating `.env` and before encrypting it. The service must be
 stopped. Load the paths from the still-plaintext `.env`:
 
-```fish
+```bash
 cd "$APP_DIR"
 
-function dotenv_get --argument-names key file
-    set -l line (string match -r -- "^$key=.*" < "$file" | tail -n 1)
-    if test -z "$line"
-        return 1
-    end
-    set -l value (string replace -r -- "^$key=" "" $line)
-    string trim --chars "'\"" -- $value
-end
-
-set -g chisel_cmd (dotenv_get CHISEL_CMD .env)
-set -g chisel_key (dotenv_get CHISEL_KEY .env)
-set -g chisel_auth (dotenv_get CHISEL_AUTHFILE .env)
+set -a
+. ./.env
+set +a
 ```
 
-Generate a completely new chisel server key. Chisel writes a new `ck-...` chunk
+Generate a completely new chisel server key. Chisel writes a new `ck-...` key
 and exits; the station code accepts this key format.
 
-```fish
-rm -f "$chisel_key.new"
-$chisel_cmd server --keygen "$chisel_key.new"
-chmod 600 "$chisel_key.new"
-mv "$chisel_key.new" "$chisel_key"
+```bash
+rm -f "$CHISEL_KEY.new"
+"$CHISEL_CMD" server --keygen "$CHISEL_KEY.new"
+chmod 600 "$CHISEL_KEY.new"
+mv "$CHISEL_KEY.new" "$CHISEL_KEY"
 ```
 
-If `$chisel_cmd` is not directly executable in fish, invoke the chisel binary
-explicitly instead, for example:
+If `CHISEL_CMD` is not directly executable, invoke the chisel binary explicitly
+instead, for example:
 
-```fish
-chisel server --keygen "$chisel_key.new"
+```bash
+chisel server --keygen "$CHISEL_KEY.new"
 ```
 
 Generate two new random chisel passwords and rewrite the auth file. The old
 `chisel.json` had empty passwords for both users. The `chisel` user keeps full
 access; `socks` remains restricted to SOCKS5.
 
-```fish
-set -g chisel_pass (openssl rand -hex 24)
-set -g socks_pass (openssl rand -hex 24)
+```bash
+chisel_pass="$(openssl rand -hex 24)"
+socks_pass="$(openssl rand -hex 24)"
 
-printf '{\n  "chisel:%s": [""],\n  "socks:%s": ["socks"]\n}\n' "$chisel_pass" "$socks_pass" > "$chisel_auth.new"
-chmod 600 "$chisel_auth.new"
-mv "$chisel_auth.new" "$chisel_auth"
+printf '{\n  "chisel:%s": [""],\n  "socks:%s": ["socks"]\n}\n' \
+    "$chisel_pass" "$socks_pass" > "$CHISEL_AUTHFILE.new"
+chmod 600 "$CHISEL_AUTHFILE.new"
+mv "$CHISEL_AUTHFILE.new" "$CHISEL_AUTHFILE"
 
 printf 'chisel:%s\nsocks:%s\n' "$chisel_pass" "$socks_pass"
 ```
@@ -187,7 +165,7 @@ again unless you print the auth file.
 If the station was previously killed or crashed, remove stale decrypted chisel
 temporary directories while the service is stopped:
 
-```fish
+```bash
 ls -ld /dev/shm/.station-chisel-* 2>/dev/null
 rm -rf /dev/shm/.station-chisel-*
 ```
@@ -205,7 +183,7 @@ If you built with a musl target, use
 
 On the server, with the service stopped:
 
-```fish
+```bash
 cd "$APP_DIR"
 chmod 755 /tmp/station.new
 mv /tmp/station.new ./station
@@ -215,12 +193,14 @@ mv /tmp/station.new ./station
 
 The binary contains the same build-time key as `encryption.key`. Run:
 
-```fish
+```bash
 cd "$APP_DIR"
-set -g chisel_key (dotenv_get CHISEL_KEY .env)
-set -g chisel_auth (dotenv_get CHISEL_AUTHFILE .env)
 
-./station encrypt-file .env "$chisel_key" "$chisel_auth"
+set -a
+. ./.env
+set +a
+
+./station encrypt-file .env "$CHISEL_KEY" "$CHISEL_AUTHFILE"
 ```
 
 Expected output:
@@ -233,14 +213,14 @@ Encrypted <chisel authfile path>
 
 Verify all files carry the `STNENC01` magic header and are private:
 
-```fish
-for f in .env "$chisel_key" "$chisel_auth"
+```bash
+for f in .env "$CHISEL_KEY" "$CHISEL_AUTHFILE"; do
     printf '%s: ' "$f"
     head -c 8 "$f"
     echo
-end
+done
 
-chmod 600 .env "$chisel_key" "$chisel_auth"
+chmod 600 .env "$CHISEL_KEY" "$CHISEL_AUTHFILE"
 ```
 
 Remove the plaintext backup copies from the server once the offline copies are
@@ -308,7 +288,7 @@ server: Fingerprint <new-fingerprint>
 Update any chisel clients with the new credentials, and pin the new fingerprint
 if your client uses `--fingerprint`:
 
-```fish
+```bash
 chisel client --auth 'chisel:<new-password>' --fingerprint '<new-fingerprint>' ...
 ```
 
