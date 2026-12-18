@@ -94,7 +94,7 @@ cp -p "$chisel_auth" ~/station-secrets-backup/users.json.old
 ```
 
 The `dotenv_get` helper is defined for the current fish session. If you open a
-new shell before section 6, re-run the helper definition above.
+new shell before encrypting secrets, re-run the helper definition above.
 
 ## 4. Put the new password hash in `.env` (server)
 
@@ -126,7 +126,72 @@ If `.env` was already encrypted earlier, decrypt it first with the new binary:
 ./station encrypt-file .env
 ```
 
-## 5. Deploy the binary (local, then server)
+## 5. Regenerate the chisel server key and credentials (server)
+
+Do this after updating `.env` and before encrypting it. The service must be
+stopped. Load the paths from the still-plaintext `.env`:
+
+```fish
+cd "$APP_DIR"
+
+function dotenv_get --argument-names key file
+    set -l line (string match -r -- "^$key=.*" < "$file" | tail -n 1)
+    if test -z "$line"
+        return 1
+    end
+    set -l value (string replace -r -- "^$key=" "" $line)
+    string trim --chars "'\"" -- $value
+end
+
+set -g chisel_cmd (dotenv_get CHISEL_CMD .env)
+set -g chisel_key (dotenv_get CHISEL_KEY .env)
+set -g chisel_auth (dotenv_get CHISEL_AUTHFILE .env)
+```
+
+Generate a completely new chisel server key. Chisel writes a new `ck-...` chunk
+and exits; the station code accepts this key format.
+
+```fish
+rm -f "$chisel_key.new"
+$chisel_cmd server --keygen "$chisel_key.new"
+chmod 600 "$chisel_key.new"
+mv "$chisel_key.new" "$chisel_key"
+```
+
+If `$chisel_cmd` is not directly executable in fish, invoke the chisel binary
+explicitly instead, for example:
+
+```fish
+chisel server --keygen "$chisel_key.new"
+```
+
+Generate two new random chisel passwords and rewrite the auth file. The old
+`chisel.json` had empty passwords for both users. The `chisel` user keeps full
+access; `socks` remains restricted to SOCKS5.
+
+```fish
+set -g chisel_pass (openssl rand -hex 24)
+set -g socks_pass (openssl rand -hex 24)
+
+printf '{\n  "chisel:%s": [""],\n  "socks:%s": ["socks"]\n}\n' "$chisel_pass" "$socks_pass" > "$chisel_auth.new"
+chmod 600 "$chisel_auth.new"
+mv "$chisel_auth.new" "$chisel_auth"
+
+printf 'chisel:%s\nsocks:%s\n' "$chisel_pass" "$socks_pass"
+```
+
+Store both printed credentials in your password manager. They are not shown
+again unless you print the auth file.
+
+If the station was previously killed or crashed, remove stale decrypted chisel
+temporary directories while the service is stopped:
+
+```fish
+ls -ld /dev/shm/.station-chisel-* 2>/dev/null
+rm -rf /dev/shm/.station-chisel-*
+```
+
+## 6. Deploy the binary (local, then server)
 
 From the build machine:
 
@@ -145,7 +210,7 @@ chmod 755 /tmp/station.new
 mv /tmp/station.new ./station
 ```
 
-## 6. Encrypt `.env` and chisel secrets (server)
+## 7. Encrypt `.env` and chisel secrets (server)
 
 The binary contains the same build-time key as `encryption.key`. Run:
 
@@ -180,7 +245,7 @@ chmod 600 .env "$chisel_key" "$chisel_auth"
 Remove the plaintext backup copies from the server once the offline copies are
 safe.
 
-## 7. Migrate the database (server/third-party DB client)
+## 8. Migrate the database (server/third-party DB client)
 
 Connect with your external DB client and run:
 
@@ -212,7 +277,7 @@ COMMIT;
 Confirm the session table name in your DB client first; the default
 `tower-sessions-sqlx-store` table is normally `tower_sessions`.
 
-## 8. Start the service and verify (server)
+## 9. Start the service and verify (server)
 
 Start station using its normal process manager and check the logs for:
 
@@ -233,7 +298,22 @@ FROM vault;
 The new row should show `STNENC02`. Download the same file and confirm it
 decrypts correctly.
 
-## 9. Rollback notes
+On startup, the chisel server log prints its new fingerprint:
+
+```text
+server: Fingerprint <new-fingerprint>
+```
+
+Update any chisel clients with the new credentials, and pin the new fingerprint
+if your client uses `--fingerprint`:
+
+```fish
+chisel client --auth 'chisel:<new-password>' --fingerprint '<new-fingerprint>' ...
+```
+
+The `socks` client should use the `socks:<new-password>` credential instead.
+
+## 10. Rollback notes
 
 - Before the first login/upload on the new binary: restore the old binary and
   old secrets from backup. The `login_stats` schema addition is harmless.
