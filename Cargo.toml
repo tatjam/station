@@ -38,5 +38,8 @@ sqlx = { version = "0.8.6", features = ["postgres", "runtime-tokio-rustls", "chr
 
 chrono = "0.4.43"
 
+ring = "0.17.14"
+zeroize = "1.8.2"
+
 # Note: we use system certificates for SMTP, change rustls-platform-verifier to webpki-roots to bundle with binary
 lettre = {version="0.11.22", default-features=false, features=["smtp-transport", "rustls", "ring", "rustls-platform-verifier", "hostname", "builder"]}

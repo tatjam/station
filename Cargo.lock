@@ -2031,6 +2031,7 @@ dependencies = [
  "hyper-util",
  "lettre",
  "maud",
+ "ring",
  "serde",
  "sqlx",
  "tokio",
@@ -2040,6 +2041,7 @@ dependencies = [
  "tower-sessions-sqlx-store",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

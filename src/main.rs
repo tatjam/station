@@ -3,12 +3,15 @@
 
 mod auth;
 mod chisel;
+mod config;
+mod crypto;
 mod inventory;
 mod mail;
 mod state;
 mod vault;
 
 use std::net::SocketAddr;
+use std::path::Path;
 
 use axum::{
     Router,
@@ -33,15 +36,39 @@ const VAULT_MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("encrypt-file") | Some("encrypt") => {
+            run_file_command(&args[2..], true);
+            return;
+        }
+        Some("decrypt-file") | Some("decrypt") => {
+            run_file_command(&args[2..], false);
+            return;
+        }
+        Some("--help") | Some("-h") => {
+            print_usage();
+            return;
+        }
+        _ => {}
+    }
+
+    if let Err(e) = config::load_dotenv() {
+        eprintln!("Failed to load environment: {}", e);
+        std::process::exit(1);
+    }
+
     if dotenvy::var("LOG_PLAIN").is_ok() {
         tracing_subscriber::fmt().with_ansi(false).init();
     } else {
         tracing_subscriber::fmt().with_ansi(true).init();
     }
 
-    dotenvy::dotenv().unwrap();
-
     let shared_state = AppState::new().await;
+
+    if let Err(e) = vault::encrypt_existing(&shared_state.pool).await {
+        tracing::error!("Failed to encrypt existing vault data: {}", e);
+    }
 
     let open_routes = Router::new()
         .route("/", get(home_page))
@@ -127,10 +154,7 @@ async fn html_page(html: &'static str) -> impl IntoResponse {
 async fn security_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
-    headers.insert(
-        header::X_FRAME_OPTIONS,
-        HeaderValue::from_static("DENY"),
-    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -144,4 +168,43 @@ async fn security_headers(request: Request, next: Next) -> Response {
 
 async fn css_file(css: &'static str) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/css")], css)
+}
+
+fn print_usage() {
+    eprintln!(
+        "Usage: station [encrypt-file|decrypt-file <path>...]\n\n\
+         With no command, starts the server and decrypts secrets in memory."
+    );
+}
+
+fn run_file_command(paths: &[String], encrypt: bool) {
+    if paths.is_empty() {
+        print_usage();
+        std::process::exit(2);
+    }
+
+    let mut failed = false;
+    for path in paths {
+        let path = Path::new(path);
+        let result = if encrypt {
+            crypto::encrypt_file_in_place(path).map(|changed| {
+                if changed {
+                    println!("Encrypted {}", path.display());
+                } else {
+                    println!("Already encrypted {}", path.display());
+                }
+            })
+        } else {
+            crypto::decrypt_file_in_place(path).map(|_| println!("Decrypted {}", path.display()))
+        };
+
+        if let Err(e) = result {
+            eprintln!("Failed to process {}: {}", path.display(), e);
+            failed = true;
+        }
+    }
+
+    if failed {
+        std::process::exit(1);
+    }
 }

@@ -6,9 +6,10 @@ use axum::{
     response::{Html, IntoResponse},
 };
 use maud::{Markup, html};
-use sqlx::QueryBuilder;
-use tracing::{error, info};
+use sqlx::{Pool, Postgres, QueryBuilder};
+use tracing::{error, info, warn};
 
+use crate::crypto;
 use crate::state::AppState;
 
 #[derive(sqlx::FromRow)]
@@ -83,6 +84,16 @@ pub async fn download(State(state): State<AppState>, Path(id): Path<String>) -> 
         }
     };
 
+    let result = if crypto::is_encrypted(&result) {
+        match crypto::decrypt(&result) {
+            Ok(plaintext) => plaintext.to_vec(),
+            Err(e) => return handle_generic_vault_error(e).into_response(),
+        }
+    } else {
+        warn!("Vault file {} is stored in plaintext", id);
+        result
+    };
+
     let disposition = format!("attachment; filename=\"{}\"", safe_download_name(&id));
 
     (
@@ -130,6 +141,11 @@ pub async fn upload(State(state): State<AppState>, mut multipart: Multipart) -> 
 
     info!("Performing vault upload for {}", id);
 
+    let encrypted = match crypto::encrypt(file_bytes.as_ref()) {
+        Ok(encrypted) => encrypted,
+        Err(e) => return handle_generic_vault_error(e).into_response(),
+    };
+
     let mut db_conn = match state.pool.acquire().await {
         Ok(conn) => conn,
         Err(e) => {
@@ -140,7 +156,7 @@ pub async fn upload(State(state): State<AppState>, mut multipart: Multipart) -> 
     let mut query = QueryBuilder::new("INSERT INTO vault (name, data) VALUES (");
     query.push_bind(&id);
     query.push(", ");
-    query.push_bind(file_bytes.as_ref());
+    query.push_bind(encrypted.as_slice());
     query.push(") ON CONFLICT (name) DO UPDATE SET data = EXCLUDED.data, modified_at = NOW()");
 
     if let Err(e) = query.build().execute(db_conn.as_mut()).await {
@@ -153,6 +169,31 @@ pub async fn upload(State(state): State<AppState>, mut multipart: Multipart) -> 
     .into_string();
 
     Html(response).into_response()
+}
+
+/// Encrypt any legacy plaintext rows in the vault table in place.
+pub async fn encrypt_existing(pool: &Pool<Postgres>) -> Result<(), String> {
+    let rows = sqlx::query_as::<_, (String, Vec<u8>)>("SELECT name, data FROM vault")
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("failed to read vault entries: {}", e))?;
+
+    for (name, data) in rows {
+        if crypto::is_encrypted(&data) {
+            continue;
+        }
+        let encrypted = crypto::encrypt(&data)
+            .map_err(|e| format!("failed to encrypt vault entry {}: {}", name, e))?;
+        sqlx::query("UPDATE vault SET data = $1 WHERE name = $2")
+            .bind(encrypted)
+            .bind(&name)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("failed to update vault entry {}: {}", name, e))?;
+        info!("Encrypted legacy vault file {}", name);
+    }
+
+    Ok(())
 }
 
 /// Strip characters that make download filenames awkward or unsafe
