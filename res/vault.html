@@ -49,7 +49,7 @@ async function uploadFile() {
     const formData = new FormData();
     formData.append('file', file, file.name)
     
-    const result = await fetch(`/api/vault/upload/`, {
+    const result = await fetch(`/api/vault/upload`, {
         method: 'POST',
         body: formData
     });
