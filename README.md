@@ -2,6 +2,8 @@ My personal station website, made with Rust and a very lightweight HTMX, Pico.cs
 
 Rust code is under GPL3, HTML files are released to the public domain. The stylesheet is based on a comment on Pico.css issues by Paul-Louis Pröve [(Link)](https://github.com/picocss/pico/discussions/482#discussioncomment-9043725).
 
+See [DEPLOYMENT.md](DEPLOYMENT.md) for the fish-shell deployment and secret/password migration procedure.
+
 ## At-rest encryption
 
 Secrets are encrypted with ChaCha20-Poly1305 using a 256-bit key that is baked
