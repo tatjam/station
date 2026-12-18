@@ -250,13 +250,14 @@ WHERE id = 1;
 DELETE FROM vault;
 
 -- Invalidate sessions so old cookies cannot survive the password change
-DELETE FROM tower_sessions;
+DELETE FROM tower_sessions.session;
 
 COMMIT;
 ```
 
-Confirm the session table name in your DB client first; the default
-`tower-sessions-sqlx-store` table is normally `tower_sessions`.
+`tower-sessions-sqlx-store` creates schema `tower_sessions` with table
+`session`. Confirm the table exists in your DB client first if your deployment
+is different.
 
 ## 9. Start the service and verify (server)
 
