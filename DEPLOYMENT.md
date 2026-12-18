@@ -118,12 +118,13 @@ Confirm there is exactly one `LOGIN_PASSWORD` line:
 grep -c '^LOGIN_PASSWORD=' .env
 ```
 
-If `.env` was already encrypted earlier, decrypt it first with the new binary:
+If `.env` was already encrypted earlier, decrypt it first with the new binary
+and leave it plaintext until the chisel and secret steps below have been
+completed:
 
 ```fish
 ./station decrypt-file .env
-# edit .env
-./station encrypt-file .env
+# edit .env; do not re-encrypt until section 7
 ```
 
 ## 5. Regenerate the chisel server key and credentials (server)
