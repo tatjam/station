@@ -2,12 +2,13 @@ use std::fmt::Display;
 
 use axum::{
     extract::{Multipart, Path, State},
-    http::header,
+    http::{StatusCode, header},
     response::{Html, IntoResponse},
 };
 use maud::{Markup, html};
 use sqlx::{Pool, Postgres, QueryBuilder};
 use tracing::{error, info, warn};
+use zeroize::Zeroizing;
 
 use crate::crypto;
 use crate::state::AppState;
@@ -63,6 +64,17 @@ pub async fn list(State(state): State<AppState>) -> impl IntoResponse {
 pub async fn download(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
     info!("Performing vault download for {}", id);
 
+    let key = match state.vault_key() {
+        Some(key) => key,
+        None => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                "Vault is locked; please log in again",
+            )
+                .into_response();
+        }
+    };
+
     let mut db_conn = match state.pool.acquire().await {
         Ok(conn) => conn,
         Err(e) => {
@@ -84,14 +96,40 @@ pub async fn download(State(state): State<AppState>, Path(id): Path<String>) -> 
         }
     };
 
-    let result = if crypto::is_encrypted(&result) {
-        match crypto::decrypt(&result) {
-            Ok(plaintext) => plaintext.to_vec(),
+    let plaintext = if crypto::is_vault_encrypted(&result) {
+        match crypto::decrypt_vault(&key, &result) {
+            Ok(plaintext) => plaintext,
             Err(e) => return handle_generic_vault_error(e).into_response(),
         }
     } else {
-        warn!("Vault file {} is stored in plaintext", id);
-        result
+        // Legacy plaintext or build-key-encrypted row: decrypt if needed, then
+        // opportunistically re-encrypt with the password-derived key.
+        let original = result;
+        let legacy = if crypto::is_encrypted(&original) {
+            match crypto::decrypt(&original) {
+                Ok(plaintext) => plaintext,
+                Err(e) => return handle_generic_vault_error(e).into_response(),
+            }
+        } else {
+            warn!("Vault file {} is stored in plaintext; migrating", id);
+            Zeroizing::new(original.clone())
+        };
+        match crypto::encrypt_vault(&key, &legacy) {
+            Ok(reencrypted) => {
+                if let Err(e) =
+                    sqlx::query("UPDATE vault SET data = $1 WHERE name = $2 AND data = $3")
+                        .bind(reencrypted)
+                        .bind(&id)
+                        .bind(&original)
+                        .execute(&state.pool)
+                        .await
+                {
+                    warn!("Failed to migrate vault file {}: {}", id, e);
+                }
+            }
+            Err(e) => warn!("Failed to re-encrypt vault file {}: {}", id, e),
+        }
+        legacy
     };
 
     let disposition = format!("attachment; filename=\"{}\"", safe_download_name(&id));
@@ -101,12 +139,23 @@ pub async fn download(State(state): State<AppState>, Path(id): Path<String>) -> 
             (header::CONTENT_TYPE, "application/octet-stream"),
             (header::CONTENT_DISPOSITION, disposition.as_str()),
         ],
-        result,
+        plaintext.to_vec(),
     )
         .into_response()
 }
 
 pub async fn upload(State(state): State<AppState>, mut multipart: Multipart) -> impl IntoResponse {
+    let key = match state.vault_key() {
+        Some(key) => key,
+        None => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                "Vault is locked; please log in again",
+            )
+                .into_response();
+        }
+    };
+
     let field_maybe = match multipart.next_field().await {
         Ok(field_maybe) => field_maybe,
         Err(e) => {
@@ -141,7 +190,7 @@ pub async fn upload(State(state): State<AppState>, mut multipart: Multipart) -> 
 
     info!("Performing vault upload for {}", id);
 
-    let encrypted = match crypto::encrypt(file_bytes.as_ref()) {
+    let encrypted = match crypto::encrypt_vault(&key, file_bytes.as_ref()) {
         Ok(encrypted) => encrypted,
         Err(e) => return handle_generic_vault_error(e).into_response(),
     };
@@ -171,26 +220,40 @@ pub async fn upload(State(state): State<AppState>, mut multipart: Multipart) -> 
     Html(response).into_response()
 }
 
-/// Encrypt any legacy plaintext rows in the vault table in place.
-pub async fn encrypt_existing(pool: &Pool<Postgres>) -> Result<(), String> {
+/// Migrate plaintext rows and legacy build-key-encrypted rows to the
+/// password-derived vault key. Runs after a successful login, when the key is
+/// available in memory.
+pub async fn migrate_with_key(pool: &Pool<Postgres>, key: &[u8; 32]) -> Result<(), String> {
     let rows = sqlx::query_as::<_, (String, Vec<u8>)>("SELECT name, data FROM vault")
         .fetch_all(pool)
         .await
         .map_err(|e| format!("failed to read vault entries: {}", e))?;
 
     for (name, data) in rows {
-        if crypto::is_encrypted(&data) {
+        if crypto::is_vault_encrypted(&data) {
             continue;
         }
-        let encrypted = crypto::encrypt(&data)
+        let plaintext = if crypto::is_encrypted(&data) {
+            crypto::decrypt(&data)
+                .map_err(|e| format!("failed to decrypt legacy vault entry {}: {}", name, e))?
+        } else {
+            Zeroizing::new(data.clone())
+        };
+        let encrypted = crypto::encrypt_vault(key, &plaintext)
             .map_err(|e| format!("failed to encrypt vault entry {}: {}", name, e))?;
-        sqlx::query("UPDATE vault SET data = $1 WHERE name = $2")
+        let result = sqlx::query("UPDATE vault SET data = $1 WHERE name = $2 AND data = $3")
             .bind(encrypted)
             .bind(&name)
+            .bind(&data)
             .execute(pool)
             .await
             .map_err(|e| format!("failed to update vault entry {}: {}", name, e))?;
-        info!("Encrypted legacy vault file {}", name);
+        if result.rows_affected() > 0 {
+            info!(
+                "Migrated vault file {} to password-derived encryption",
+                name
+            );
+        }
     }
 
     Ok(())

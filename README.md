@@ -20,8 +20,14 @@ Encrypt secret files in place on the server with the same binary:
 ./station encrypt-file .env chisel.key user.json
 ```
 
-The server transparently decrypts `.env` (or `.env.enc`) in memory, decrypts
+The server transparently decrypts `.env` (or `.env.enc`) in memory and decrypts
 the chisel key/auth JSON to a private `/dev/shm` directory for chisel (removed
-on exit/restart), and encrypts vault database uploads at rest. Existing plaintext
-vault rows are encrypted on startup. Use `decrypt-file` to reverse the operation
-for editing.
+on exit/restart). Use `decrypt-file` to reverse the operation for editing.
+
+Vault database files use a separate key derived from the login password with
+Argon2id, bound to the salt in the stored `LOGIN_PASSWORD` hash. The derived key
+exists only in server memory after login: logging out or restarting the server
+requires logging in again before the vault can be unlocked. Plaintext and older
+build-key-encrypted vault rows are migrated to the password-derived key after a
+successful login. Changing `LOGIN_PASSWORD` changes the vault key, so decrypt or
+migrate existing vault files before rotating the password.

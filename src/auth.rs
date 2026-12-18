@@ -13,6 +13,7 @@ use serde::Deserialize;
 use std::net::SocketAddr;
 use tower_sessions::Session;
 use tracing::{error, info, warn};
+use zeroize::{Zeroize, Zeroizing};
 
 const AUTH_SESSION_NAME: &str = "auth";
 const FAILED_EMAIL_COOLDOWN_SECS: i64 = 86400;
@@ -83,7 +84,22 @@ fn login_failed_response() -> Response {
     .into_response()
 }
 
-pub async fn auth_guard(session: Session, request: Request, next: Next) -> Response {
+fn auth_redirect(request: &Request) -> Response {
+    if request.headers().contains_key("HX-Request") {
+        // htmx swaps responses into the current page, so a redirect must be
+        // signalled through a header instead of a 303
+        ([("HX-Redirect", "/login")], "").into_response()
+    } else {
+        Redirect::to("/login").into_response()
+    }
+}
+
+pub async fn auth_guard(
+    State(state): State<AppState>,
+    session: Session,
+    request: Request,
+    next: Next,
+) -> Response {
     let auth = session
         .get::<bool>(AUTH_SESSION_NAME)
         .await
@@ -91,13 +107,18 @@ pub async fn auth_guard(session: Session, request: Request, next: Next) -> Respo
         .unwrap_or(false);
 
     if auth {
+        let path = request.uri().path();
+        let needs_vault_key = path == "/vault" || path.starts_with("/api/vault/");
+        if needs_vault_key && state.vault_key().is_none() {
+            // A server restart drops the in-memory vault key; force a re-login
+            // rather than serving vault requests without the user's password.
+            warn!("Vault requested without an unlocked key; requiring re-login");
+            session.delete().await.ok();
+            return auth_redirect(&request);
+        }
         next.run(request).await
-    } else if request.headers().contains_key("HX-Request") {
-        // htmx swaps responses into the current page, so a redirect must be
-        // signalled through a header instead of a 303
-        ([("HX-Redirect", "/login")], "").into_response()
     } else {
-        Redirect::to("/login").into_response()
+        auth_redirect(&request)
     }
 }
 
@@ -114,7 +135,7 @@ pub async fn login_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     session: Session,
-    Form(creds): Form<LoginCredentials>,
+    Form(mut creds): Form<LoginCredentials>,
 ) -> Response {
     let ip = get_real_ip(&headers, addr);
 
@@ -127,10 +148,22 @@ pub async fn login_handler(
     }
 
     let pass_valid = Argon2::default()
-        .verify_password(creds.password.as_bytes(), &state.password_hash.password_hash())
+        .verify_password(
+            creds.password.as_bytes(),
+            &state.password_hash.password_hash(),
+        )
         .is_ok();
 
     if pass_valid {
+        let vault_key = match state.derive_vault_key(&creds.password) {
+            Ok(key) => key,
+            Err(e) => {
+                error!("Failed to derive vault key: {}", e);
+                return (StatusCode::INTERNAL_SERVER_ERROR, "Session error").into_response();
+            }
+        };
+        creds.password.zeroize();
+
         if let Err(e) = session.cycle_id().await {
             error!("Failed to cycle session id: {}", e);
             return (StatusCode::INTERNAL_SERVER_ERROR, "Session error").into_response();
@@ -139,6 +172,16 @@ pub async fn login_handler(
             error!("Failed to store session auth flag: {}", e);
             return (StatusCode::INTERNAL_SERVER_ERROR, "Session error").into_response();
         }
+
+        let migration_key = Zeroizing::new(*vault_key);
+        state.set_vault_key(vault_key);
+        let pool = state.pool.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::vault::migrate_with_key(&pool, &migration_key).await {
+                error!("Failed to migrate vault encryption: {}", e);
+            }
+        });
+
         info!("Successful login from {}", ip);
 
         // Grab stats before reset for the email
@@ -179,6 +222,7 @@ pub async fn login_handler(
         resp_headers.insert("HX-Redirect", "/inventory".parse().unwrap());
         (resp_headers, "").into_response()
     } else {
+        creds.password.zeroize();
         warn!("Failed login attempt from {}", ip);
 
         let new_count = sqlx::query_scalar::<_, i32>(
@@ -224,7 +268,8 @@ pub async fn login_handler(
     }
 }
 
-pub async fn logout_handler(session: Session) -> impl IntoResponse {
+pub async fn logout_handler(State(state): State<AppState>, session: Session) -> impl IntoResponse {
+    state.clear_vault_key();
     session.delete().await.ok();
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("HX-Redirect", "/login".parse().unwrap());

@@ -66,10 +66,6 @@ async fn main() {
 
     let shared_state = AppState::new().await;
 
-    if let Err(e) = vault::encrypt_existing(&shared_state.pool).await {
-        tracing::error!("Failed to encrypt existing vault data: {}", e);
-    }
-
     let open_routes = Router::new()
         .route("/", get(home_page))
         .route(
@@ -114,7 +110,10 @@ async fn main() {
             "/api/inventory/download-backup",
             get(inventory::download_backup_handler),
         )
-        .route_layer(middleware::from_fn(auth::auth_guard));
+        .route_layer(middleware::from_fn_with_state(
+            shared_state.clone(),
+            auth::auth_guard,
+        ));
 
     let session_layer = shared_state.setup_session_store().await;
 
