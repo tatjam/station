@@ -12,10 +12,10 @@ use std::net::SocketAddr;
 
 use axum::{
     Router,
-    extract::DefaultBodyLimit,
-    http::header,
-    middleware::{self},
-    response::{Html, IntoResponse, Redirect},
+    extract::{DefaultBodyLimit, Request},
+    http::{HeaderValue, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use tower_sessions::Session;
@@ -27,6 +27,9 @@ const LOGIN_HTML: &str = include_str!("../res/login.html");
 const INVENTORY_HTML: &str = include_str!("../res/inventory.html");
 const VAULT_HTML: &str = include_str!("../res/vault.html");
 const STYLE_CSS: &str = include_str!("../res/style.css");
+
+// Sane limit could likely be removed
+const VAULT_MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 #[tokio::main]
 async fn main() {
@@ -55,7 +58,7 @@ async fn main() {
         .route("/api/vault/download/{id}", get(vault::download))
         .route(
             "/api/vault/upload",
-            post(vault::upload).layer(DefaultBodyLimit::disable()),
+            post(vault::upload).layer(DefaultBodyLimit::max(VAULT_MAX_UPLOAD_BYTES)),
         )
         .route("/inventory", get(|| html_page(INVENTORY_HTML)))
         .route("/logout", post(auth::logout_handler))
@@ -92,7 +95,8 @@ async fn main() {
         .merge(open_routes)
         .merge(auth_routes)
         .with_state(shared_state)
-        .layer(session_layer);
+        .layer(session_layer)
+        .layer(middleware::from_fn(security_headers));
 
     let host = dotenvy::var("HOST").unwrap();
     let listener = tokio::net::TcpListener::bind(host).await.unwrap();
@@ -117,6 +121,25 @@ async fn home_page(session: Session) -> impl IntoResponse {
 
 async fn html_page(html: &'static str) -> impl IntoResponse {
     Html(html)
+}
+
+/// Security headers applied to every response
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
 }
 
 async fn css_file(css: &'static str) -> impl IntoResponse {

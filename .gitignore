@@ -1,4 +1,4 @@
 /target
 .env
-./deploy.sh
+/deploy.sh
 inventory_backup*.sql

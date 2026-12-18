@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::{
     Router,
     body::Body,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{Request, State},
     http::{StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::any,
@@ -83,12 +83,22 @@ impl ChiselConfig {
 }
 
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .fallback(any(proxy))
-        .layer(DefaultBodyLimit::disable())
+    Router::new().fallback(any(proxy))
 }
 
 async fn proxy(State(state): State<AppState>, mut req: Request) -> Response {
+    // Only forward websocket upgrades to the chisel server. Everything else
+    // (e.g. chisel's own /health and /version endpoints) stays hidden behind
+    // a plain 404, shrinking the unauthenticated surface to just the tunnel.
+    let is_upgrade = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if !is_upgrade {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    }
+
     let upgrade = hyper::upgrade::on(&mut req);
 
     let path = req

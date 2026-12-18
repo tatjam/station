@@ -83,7 +83,7 @@ pub async fn download(State(state): State<AppState>, Path(id): Path<String>) -> 
         }
     };
 
-    let disposition = format!("attachment; filename=\"{}\"", id);
+    let disposition = format!("attachment; filename=\"{}\"", safe_download_name(&id));
 
     (
         [
@@ -153,6 +153,21 @@ pub async fn upload(State(state): State<AppState>, mut multipart: Multipart) -> 
     .into_string();
 
     Html(response).into_response()
+}
+
+/// Strip characters that make download filenames awkward or unsafe
+/// (quotes, control characters, path separators, non-ASCII header bytes)
+fn safe_download_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+        .collect();
+    let trimmed = cleaned.trim_matches([' ', '.']);
+    if trimmed.is_empty() {
+        "download".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub fn html_table_row(result: &str, modified_at: chrono::NaiveDateTime) -> Markup {

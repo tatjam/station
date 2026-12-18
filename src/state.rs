@@ -1,3 +1,4 @@
+use argon2::password_hash::PasswordHashString;
 use sqlx::{Pool, Postgres, postgres::PgPoolOptions};
 use tower_sessions::{ExpiredDeletion, Expiry, SessionManagerLayer, cookie::time::Duration};
 use tower_sessions_sqlx_store::PostgresStore;
@@ -8,7 +9,9 @@ use crate::mail::MailConfig;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub password_hash: String,
+    // Parsed once at startup, so a malformed hash fails fast instead of
+    // panicking on every login attempt
+    pub password_hash: PasswordHashString,
     pub pool: Pool<Postgres>,
     pub mail: MailConfig,
     pub chisel: ChiselConfig,
@@ -68,7 +71,9 @@ impl AppState {
             .await
             .expect("Failed to connect to Postgres");
 
-        let password_hash = dotenvy::var("LOGIN_PASSWORD").unwrap();
+        let password_hash =
+            PasswordHashString::new(dotenvy::var("LOGIN_PASSWORD").unwrap().as_str())
+                .expect("LOGIN_PASSWORD is not a valid PHC-format Argon2 hash");
 
         let mail = MailConfig::new();
         let chisel = ChiselConfig::new().await;
