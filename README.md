@@ -16,15 +16,20 @@ into the binary at build time. The key is read from (in order):
 Release builds fail if no key is provided. Debug builds without a key use a
 generated key under `target/dev-encryption.key`. **Do not commit the key.**
 
-Encrypt secret files in place on the server with the same binary:
+Encrypt and decrypt secret files with the same binary:
 
 ```sh
-./station encrypt-file .env chisel.key user.json
+./station encrypt-file .env
+./station decrypt-file .env
 ```
+
+Of course, because the key is stored in the binary, the encrypted files are still critical
+to keep well protected and rotate in case of leak. This merely prevents trivial `.env` scrappers
+from getting credentials or atleast slows them down a bit.
 
 The server transparently decrypts `.env` (or `.env.enc`) in memory and decrypts
 the chisel key/auth JSON to a private `/dev/shm` directory for chisel (removed
-on exit/restart). Use `decrypt-file` to reverse the operation for editing.
+on exit/restart).
 
 Vault database files use a separate key derived from the login password with
 Argon2id, bound to the salt in the stored `LOGIN_PASSWORD` hash. The derived key
