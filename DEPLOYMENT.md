@@ -1,234 +1,80 @@
-# Deployment and secret migration (local fish, server bash)
+# Deployment and secret migration
 
 This guide assumes:
 
-- your local shell is fish;
-- the server shell is bash;
-- `encryption.key` already exists in the repo root;
-- `cargo build --release` has already produced `target/release/station`;
-- you are willing to discard the existing vault contents.
+- `encryption.key` already exists in the repo root
+- `cargo build --release --target x86_64-unknown-linux-musl` has already produced `target/x86_64-unknown-linux-musl/release/station`
+- You are willing to discard the existing vault contents (optional!)
+- After the first new vault upload, do not change `LOGIN_PASSWORD` again unless you preserve or re-encrypt the vault.
 
-Commands marked **local** run on the build machine and use fish. Commands marked
-**server** run on the deployed machine and use bash. The server examples assume
-the app lives in `$HOME/station`; adjust `APP_DIR` if needed.
-
-## Important warnings
-
-- Keep a secure offline copy of `encryption.key`. Losing it means losing the
-  ability to decrypt `.env`, the chisel secrets, and to rebuild the binary.
-- Do not commit `encryption.key` and do not copy it to the server when deploying
-  only the built binary.
-- Changing `LOGIN_PASSWORD` changes the vault encryption key. Because this guide
-  deletes the vault, that is intentional here.
-- After the first new vault upload, do not change `LOGIN_PASSWORD` again unless
-  you preserve or re-encrypt the vault.
-
-## 1. Back up the encryption key (local)
-
-```fish
-set -g BACKUP_DIR ~/station-offline-backup
-mkdir -p "$BACKUP_DIR"
-chmod 700 "$BACKUP_DIR"
-cp -p encryption.key "$BACKUP_DIR/station-encryption.key"
-```
-
-Keep this backup offline and access-restricted.
-
-## 2. Generate the new `LOGIN_PASSWORD` hash (local)
-
-```fish
-python3 -m venv /tmp/argon2-venv
-/tmp/argon2-venv/bin/pip install -q argon2-cffi
-
-/tmp/argon2-venv/bin/python -c '
-from getpass import getpass
-from argon2 import PasswordHasher
-
-password = getpass("New station login password: ")
-if password != getpass("Repeat password: "):
-    raise SystemExit("passwords do not match")
-
-print(PasswordHasher(
-    time_cost=3,
-    memory_cost=19456,
-    parallelism=1,
-).hash(password))
-'
-```
-
-Save the plaintext password in a password manager. Copy the printed PHC string,
-which starts with `$argon2id$v=19$...`.
-
-## 3. Stop the old service and back up secrets (server)
-
-Stop the existing station service using its process manager.
-
-Back up the current plaintext files. If possible, copy these backups off the
-server and delete the server-side plaintext copies after migration.
+# Generate the `LOGIN_PASSWORD` hash (local)
 
 ```bash
-APP_DIR="$HOME/station"
-cd "$APP_DIR"
-
-mkdir -p ~/station-secrets-backup
-chmod 700 ~/station-secrets-backup
-cp -p .env ~/station-secrets-backup/.env.old
-
-set -a
-. ./.env
-set +a
-
-cp -p "$CHISEL_KEY" ~/station-secrets-backup/chisel.key.old
-cp -p "$CHISEL_AUTHFILE" ~/station-secrets-backup/users.json.old
+cd extra
+uv run password_hasher.py
 ```
 
-## 4. Put the new password hash in `.env` (server)
+(Remember to save the plaintext in a password manager!)
 
-With the service stopped and `.env` still plaintext:
+# Generate the .env
+
+Create a copy of testing.env, and modify all the values to your actual deployment. Notably:
+- DB_PASSWORD is stored in plaintext
+- LOGIN_PASSWORD is the hash generated previously. Place it between single quotes `'like-this'`.
+- SMTP_PASSWORD is stored in plaintext
+
+# Encrypt the .env
+
+Note, this will overwrite the `.env` file with the encrypted version using the private key in the binary!
 
 ```bash
-cd "$APP_DIR"
-nano .env
+./station encrypt-file /path/to/.env
 ```
 
-Replace the `LOGIN_PASSWORD` line with the new PHC string. Use single quotes
-because the hash contains `$` characters:
+# Generate chisel key and credentials
 
-```dotenv
-LOGIN_PASSWORD='$argon2id$v=19$m=19456,t=3,p=1$...'
-```
-
-Confirm there is exactly one `LOGIN_PASSWORD` line:
+Use chisel binary to generate a private key:
 
 ```bash
-grep -c '^LOGIN_PASSWORD=' .env
+chisel server --keygen chisel.key
+chmod 600 chisel.key
 ```
 
-If `.env` was already encrypted earlier, decrypt it first with the new binary
-and leave it plaintext until the chisel and secret steps below have been
-completed:
+Generate two new chisel passwords and rewrite the auth file. The `chisel` user keeps full access and `socks` remains restricted to SOCKS5. The file must look like
+
+```json
+{
+  "chisel:password": [""],
+  "socks:another-password": ["socks"]
+}
+```
+
+# Encrypt the chisel key and credentials
 
 ```bash
-./station decrypt-file .env
-# edit .env; do not re-encrypt until section 7
+./station encrypt-file /path/to/chisel.json
+./station encrypt-file /path/to/chisel.key
 ```
 
-## 5. Regenerate the chisel server key and credentials (server)
-
-Do this after updating `.env` and before encrypting it. The service must be
-stopped. Load the paths from the still-plaintext `.env`:
+# Deploy the binary and encrypted secrets
 
 ```bash
-cd "$APP_DIR"
-
-set -a
-. ./.env
-set +a
+scp target/x86_64-unknown-linux-musl/release/station server:/path/to/station
+scp /path/to/chisel.json server:/path/to/chisel.json
+scp /path/to/chisel.key server:/path/to/chisel.key
+scp /path/to/.env server:/path/to/.env
+# (ssh into the server)
+chmod 700 /path/to/station
+chmod 600 /path/to/chisel.json
+chmod 600 /path/to/chisel.key
+chmod 600 /path/to/.env
 ```
 
-Generate a completely new chisel server key. Chisel writes a new `ck-...` key
-and exits; the station code accepts this key format.
+(Also deploy the chisel binary, usually just copy it directly. This one is not as critical as it contains no secrets).
 
-```bash
-rm -f "$CHISEL_KEY.new"
-"$CHISEL_CMD" server --keygen "$CHISEL_KEY.new"
-chmod 600 "$CHISEL_KEY.new"
-mv "$CHISEL_KEY.new" "$CHISEL_KEY"
-```
+# Database migration
 
-If `CHISEL_CMD` is not directly executable, invoke the chisel binary explicitly
-instead, for example:
-
-```bash
-chisel server --keygen "$CHISEL_KEY.new"
-```
-
-Generate two new random chisel passwords and rewrite the auth file. The old
-`chisel.json` had empty passwords for both users. The `chisel` user keeps full
-access; `socks` remains restricted to SOCKS5.
-
-```bash
-chisel_pass="$(openssl rand -hex 24)"
-socks_pass="$(openssl rand -hex 24)"
-
-printf '{\n  "chisel:%s": [""],\n  "socks:%s": ["socks"]\n}\n' \
-    "$chisel_pass" "$socks_pass" > "$CHISEL_AUTHFILE.new"
-chmod 600 "$CHISEL_AUTHFILE.new"
-mv "$CHISEL_AUTHFILE.new" "$CHISEL_AUTHFILE"
-
-printf 'chisel:%s\nsocks:%s\n' "$chisel_pass" "$socks_pass"
-```
-
-Store both printed credentials in your password manager. They are not shown
-again unless you print the auth file.
-
-If the station was previously killed or crashed, remove stale decrypted chisel
-temporary directories while the service is stopped:
-
-```bash
-ls -ld /dev/shm/.station-chisel-* 2>/dev/null
-rm -rf /dev/shm/.station-chisel-*
-```
-
-## 6. Deploy the binary (local, then server)
-
-From the build machine:
-
-```fish
-scp target/release/station server:/tmp/station.new
-```
-
-If you built with a musl target, use
-`target/x86_64-unknown-linux-musl/release/station` instead.
-
-On the server, with the service stopped:
-
-```bash
-cd "$APP_DIR"
-chmod 755 /tmp/station.new
-mv /tmp/station.new ./station
-```
-
-## 7. Encrypt `.env` and chisel secrets (server)
-
-The binary contains the same build-time key as `encryption.key`. Run:
-
-```bash
-cd "$APP_DIR"
-
-set -a
-. ./.env
-set +a
-
-./station encrypt-file .env "$CHISEL_KEY" "$CHISEL_AUTHFILE"
-```
-
-Expected output:
-
-```text
-Encrypted .env
-Encrypted <chisel key path>
-Encrypted <chisel authfile path>
-```
-
-Verify all files carry the `STNENC01` magic header and are private:
-
-```bash
-for f in .env "$CHISEL_KEY" "$CHISEL_AUTHFILE"; do
-    printf '%s: ' "$f"
-    head -c 8 "$f"
-    echo
-done
-
-chmod 600 .env "$CHISEL_KEY" "$CHISEL_AUTHFILE"
-```
-
-Remove the plaintext backup copies from the server once the offline copies are
-safe.
-
-## 8. Migrate the database (server/third-party DB client)
-
-Connect with your external DB client and run:
+Connect to the DB and run
 
 ```sql
 BEGIN;
@@ -246,20 +92,17 @@ SET failed_attempts = 0,
     last_failed_at = NULL
 WHERE id = 1;
 
--- Existing vault contents are intentionally discarded
+-- WARNING: Disable the next line if you want to keep the vault and have station
+-- opportunistically encrypt it.
 DELETE FROM vault;
 
--- Invalidate sessions so old cookies cannot survive the password change
+-- Invalidate sessions
 DELETE FROM tower_sessions.session;
 
 COMMIT;
 ```
 
-`tower-sessions-sqlx-store` creates schema `tower_sessions` with table
-`session`. Confirm the table exists in your DB client first if your deployment
-is different.
-
-## 9. Start the service and verify (server)
+# Verify data is stored encrypted
 
 Start station using its normal process manager and check the logs for:
 
@@ -268,9 +111,10 @@ Start station using its normal process manager and check the logs for:
 - no chisel startup errors;
 - no vault migration errors.
 
+(You can also check all files to see they are encrypted blobs).
+
 Log in with the new password. Because the vault was cleared, there is no legacy
-vault data to migrate. Upload a test file through the site, then verify via the
-DB client:
+vault data to migrate. Upload a non-critical test file through the site, then verify via the DB client:
 
 ```sql
 SELECT name, encode(substring(data FROM 1 FOR 8), 'escape') AS magic
@@ -295,11 +139,3 @@ chisel client --auth 'chisel:<new-password>' --fingerprint '<new-fingerprint>' .
 
 The `socks` client should use the `socks:<new-password>` credential instead.
 
-## 10. Rollback notes
-
-- Before the first login/upload on the new binary: restore the old binary and
-  old secrets from backup. The `login_stats` schema addition is harmless.
-- After uploading a new vault file: rows are `STNENC02` and old binaries cannot
-  read them. Clear `vault` again before reverting, or keep using the new binary.
-- Deleting `tower_sessions` only logs users out; it does not delete application
-  data.
